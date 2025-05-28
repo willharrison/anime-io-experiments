@@ -1,0 +1,38 @@
+version: '3.8'
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    # Expose the backend port to the host machine so the server's Nginx can connect to it
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./backend/chat_history.log:/root/chat_history.log
+    restart: unless-stopped
+    networks:
+      - chat-network
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"  # Expose on port 8000 for production
+    volumes:
+      - ./frontend/nginx.conf:/etc/nginx/conf.d/default.conf
+    environment:
+      - REACT_APP_API_URL=https://anime.io/api
+      - REACT_APP_WS_URL=wss://anime.io/api/ws
+      
+      - NODE_ENV=production
+    depends_on:
+      - backend
+    restart: unless-stopped
+    networks:
+      - chat-network
+
+networks:
+  chat-network:
+    driver: bridge
