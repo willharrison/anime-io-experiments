@@ -11,6 +11,7 @@
   --discord-text: #72767d;
   --discord-channel: #8e9297;
   --discord-mention: #faa61a;
+  --discord-away: #747f8d;
 }
 
 /* Reset some default browser styles */
@@ -144,6 +145,15 @@ html, body, #root, .App {
 
 .user-status.online {
   background-color: var(--discord-green);
+}
+
+.user-status.away {
+  background-color: var(--discord-away);
+}
+
+.user-name.away {
+  color: var(--discord-away);
+  font-style: italic;
 }
 
 /* Users Sidebar - Right */

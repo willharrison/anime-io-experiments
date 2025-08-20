@@ -7,6 +7,8 @@ const DiscordChatRoom = ({ username, onLogout, onUsernameChange }) => {
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState("");
   const [activeUsers, setActiveUsers] = useState([]);
+  const [userStatus, setUserStatus] = useState("active");
+  const [userStatusMap, setUserStatusMap] = useState({});
 
   const socketRef = useRef(null);
   const messagesEndRef = useRef(null);
@@ -18,135 +20,37 @@ const DiscordChatRoom = ({ username, onLogout, onUsernameChange }) => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   };
 
-  // Robust WebSocket connection with keepalive and reconnection
-  // const connectWebSocket = () => {
-  //   // Determine wsUrl as before
-  //   const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  //   let wsUrl;
-  //   if (process.env.NODE_ENV === "production" && process.env.REACT_APP_WS_URL) {
-  //     let wsBaseUrl = process.env.REACT_APP_WS_URL;
-  //     if (!wsBaseUrl.startsWith("ws://") && !wsBaseUrl.startsWith("wss://")) {
-  //       wsBaseUrl =
-  //         window.location.protocol === "https:"
-  //           ? `wss://${wsBaseUrl}`
-  //           : `ws://${wsBaseUrl}`;
-  //     }
-  //     if (!wsBaseUrl.includes("/api/ws")) {
-  //       if (!wsBaseUrl.includes("/ws")) {
-  //         wsBaseUrl = wsBaseUrl.endsWith("/")
-  //           ? `${wsBaseUrl}ws`
-  //           : `${wsBaseUrl}/ws`;
-  //       }
-  //     }
-  //     const hasParams = wsBaseUrl.includes("?");
-  //     const separator = hasParams ? "&" : "?";
-  //     wsUrl = `${wsBaseUrl}${separator}username=${encodeURIComponent(
-  //       username
-  //     )}`;
-  //   } else if (process.env.NODE_ENV === "production") {
-  //     wsUrl = `${wsProtocol}//${
-  //       window.location.host
-  //     }/api/ws?username=${encodeURIComponent(username)}`;
-  //   } else {
-  //     wsUrl = `ws://localhost:8080/ws?username=${encodeURIComponent(username)}`;
-  //   }
+  useEffect(() => {
+    // Function to handle visibility change
+    const handleVisibilityChange = () => {
+      if (
+        !socketRef.current ||
+        socketRef.current.readyState !== WebSocket.OPEN
+      ) {
+        return;
+      }
 
-  //   if (socketRef.current) {
-  //     socketRef.current.close();
-  //   }
-  //   socketRef.current = new WebSocket(wsUrl);
+      const newStatus = document.hidden ? "away" : "active";
+      setUserStatus(newStatus);
 
-  //   socketRef.current.onopen = () => {
-  //     setConnected(true);
-  //     setError("");
-  //     // Start ping interval for keepalive
-  //     if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
-  //     pingIntervalRef.current = setInterval(() => {
-  //       if (
-  //         socketRef.current &&
-  //         socketRef.current.readyState === WebSocket.OPEN
-  //       ) {
-  //         socketRef.current.send(JSON.stringify({ type: "ping" }));
-  //       }
-  //     }, 20000); // every 20 seconds
-  //   };
+      // Send status change to server
+      console.log(`Sending status change: ${newStatus}`);
+      socketRef.current.send(
+        JSON.stringify({
+          type: "status_update",
+          content: newStatus,
+        })
+      );
+    };
 
-  //   socketRef.current.onclose = () => {
-  //     setConnected(false);
-  //     setError(
-  //       "Disconnected - Connection lost. Please refresh the page to reconnect."
-  //     );
-  //     // Reconnect immediately (no delay)
-  //     if (reconnectTimeoutRef.current)
-  //       clearTimeout(reconnectTimeoutRef.current);
-  //     reconnectTimeoutRef.current = setTimeout(connectWebSocket, 0);
-  //     if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
-  //   };
+    // Add event listener for visibility change
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
-  //   socketRef.current.onerror = () => {
-  //     setError("WebSocket error");
-  //     setConnected(false);
-  //   };
-
-  //   socketRef.current.onmessage = (event) => {
-  //     try {
-  //       const message = JSON.parse(event.data);
-  //       // Respond to pong or handle as needed
-  //       if (message.type === "pong") {
-  //         // Optionally handle pong
-  //         return;
-  //       }
-  //       // Existing message handling logic...
-  //       // (copy the original onmessage logic here)
-  //       // Handle assigned_username message type (special message from server)
-  //       if (message.type === "assigned_username") {
-  //         const assignedUsername = message.content;
-  //         if (assignedUsername && assignedUsername !== username) {
-  //           localStorage.setItem("chatUsername", assignedUsername);
-  //           if (onUsernameChange) onUsernameChange(assignedUsername);
-  //           setMessages((prev) => [
-  //             ...prev,
-  //             {
-  //               type: "system",
-  //               content: `Your username has been changed to ${assignedUsername} because the original name was already in use.`,
-  //               timestamp: new Date(),
-  //             },
-  //           ]);
-  //         }
-  //         return;
-  //       }
-  //       if (message.users && Array.isArray(message.users)) {
-  //         setActiveUsers(message.users);
-  //       }
-  //       if (message.type === "userlist") return;
-  //       if (message.type === "system") {
-  //         const joinMatch = message.content.match(/^(.*) has joined the chat$/);
-  //         const leaveMatch = message.content.match(/^(.*) has left the chat$/);
-  //         if (
-  //           (joinMatch || leaveMatch) &&
-  //           message.users &&
-  //           Array.isArray(message.users)
-  //         ) {
-  //           setActiveUsers(message.users);
-  //         }
-  //       }
-  //       setMessages((prev) => {
-  //         if (message.type !== "system") return [...prev, message];
-  //         const isDuplicate = prev.some(
-  //           (msg) =>
-  //             msg.type === "system" &&
-  //             msg.content === message.content &&
-  //             new Date(msg.timestamp).getTime() > new Date().getTime() - 5000
-  //         );
-  //         if (isDuplicate) return prev;
-  //         else return [...prev, message];
-  //       });
-  //       setTimeout(scrollToBottom, 100);
-  //     } catch (err) {
-  //       // Ignore parse errors
-  //     }
-  //   };
-  // };
+    // Clean up
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, []);
 
   // Connect to WebSocket and load chat history
   useEffect(() => {
@@ -319,6 +223,14 @@ const DiscordChatRoom = ({ username, onLogout, onUsernameChange }) => {
         },
       ]);
 
+      // Send initial status
+      socketRef.current.send(
+        JSON.stringify({
+          type: "status_update",
+          content: document.hidden ? "away" : "active",
+        })
+      );
+
       // Start ping interval for keepalive
       if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
       pingIntervalRef.current = setInterval(() => {
@@ -338,10 +250,9 @@ const DiscordChatRoom = ({ username, onLogout, onUsernameChange }) => {
         console.log("Parsed message:", message);
 
         if (message.type === "pong") {
-          // Optionally handle pong
           return;
         }
-        // Handle assigned_username message type (special message from server)
+
         if (message.type === "assigned_username") {
           const assignedUsername = message.content;
           console.log("Received assigned username:", assignedUsername);
@@ -372,16 +283,9 @@ const DiscordChatRoom = ({ username, onLogout, onUsernameChange }) => {
           return; // Don't display the assigned_username message
         }
 
-        // Handle user list messages
-        if (message.users && Array.isArray(message.users)) {
-          console.log("Received user list:", message.users);
-          setActiveUsers(message.users);
-        }
-
-        // Special handling for userlist type messages (don't display them)
         if (message.type === "userlist") {
-          console.log("Received userlist message, not displaying");
-          return;
+          setActiveUsers(message.users);
+          setUserStatusMap(message.user_status);
         }
 
         // Also update active users from system messages about joining/leaving
@@ -405,8 +309,11 @@ const DiscordChatRoom = ({ username, onLogout, onUsernameChange }) => {
         // Filter out duplicate system messages
         setMessages((prev) => {
           // For regular messages, always add them
-          if (message.type !== "system") {
+          if (message.type == "message") {
             return [...prev, message];
+          }
+          if (message.type != "system") {
+            return prev;
           }
 
           // For system messages, check if we already have a similar one
@@ -453,6 +360,15 @@ const DiscordChatRoom = ({ username, onLogout, onUsernameChange }) => {
     return () => {
       console.log("Component unmounting, closing WebSocket connection");
       if (socketRef.current) {
+        // Send a final status update if possible
+        if (socketRef.current.readyState === WebSocket.OPEN) {
+          socketRef.current.send(
+            JSON.stringify({
+              type: "status_update",
+              content: "away",
+            })
+          );
+        }
         socketRef.current.close();
       }
     };
@@ -467,6 +383,7 @@ const DiscordChatRoom = ({ username, onLogout, onUsernameChange }) => {
     }
 
     const messageObj = {
+      type: "message",
       content: newMessage.trim(),
     };
 
@@ -563,8 +480,13 @@ const DiscordChatRoom = ({ username, onLogout, onUsernameChange }) => {
     return groups;
   };
 
-  // Get unique active users
-  const uniqueActiveUsers = [...new Set(activeUsers)];
+  // Get unique active users and sort by status (active first, then away)
+  const uniqueActiveUsers = [...new Set(activeUsers)].sort((a, b) => {
+    const statusA = userStatusMap[a];
+    const statusB = userStatusMap[b];
+    if (statusA === statusB) return a.localeCompare(b);
+    return statusA === "away" ? 1 : -1; // Active users first
+  });
 
   // Group the messages
   const messageGroups = groupMessages(messages);
@@ -684,13 +606,20 @@ const DiscordChatRoom = ({ username, onLogout, onUsernameChange }) => {
           </div>
         </div>
         <div className="user-list">
-          {uniqueActiveUsers.map((user, index) => (
-            <div key={index} className="user-item">
-              <div className="user-avatar">{getInitials(user)}</div>
-              <div className="user-name">{user}</div>
-              <div className="user-status online"></div>
-            </div>
-          ))}
+          {uniqueActiveUsers.map((user, index) => {
+            const isAway = userStatusMap[user] === "away";
+            return (
+              <div key={index} className="user-item">
+                <div className="user-avatar">{getInitials(user)}</div>
+                <div className={`user-name ${isAway ? "away" : ""}`}>
+                  {user}
+                </div>
+                <div
+                  className={`user-status ${isAway ? "away" : "online"}`}
+                ></div>
+              </div>
+            );
+          })}
         </div>
       </div>
     </div>

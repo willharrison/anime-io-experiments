@@ -15,22 +15,23 @@ import (
 
 // Message represents a chat message
 type Message struct {
-	Type      string    `json:"type"`
-	Username  string    `json:"username"`
-	Content   string    `json:"content"`
-	Timestamp time.Time `json:"timestamp"`
-	Users     []string  `json:"users,omitempty"`
+	Type       string            `json:"type"`
+	Username   string            `json:"username"`
+	Content    string            `json:"content"`
+	Timestamp  time.Time         `json:"timestamp"`
+	Users      []string          `json:"users,omitempty"`
+	Status     string            `json:"status,omitempty"`
+	UserStatus map[string]string `json:"user_status,omitempty"`
 }
 
 // Global variables
 var (
-	clients       = make(map[*websocket.Conn]string) // connected clients (websocket -> username)
-	activeUsers   = make(map[string]int)             // users who are currently in the chat and their connection count
-	pendingLeaves = make(map[string]bool)            // users with pending leave messages
-	broadcast     = make(chan Message)               // broadcast channel
-	mutex         = sync.Mutex{}                     // mutex for clients map
-	chatLog       = "chat_history.log"               // file to store chat history
-	chatHistory   []Message                          // in-memory chat history
+	clients     = make(map[*websocket.Conn]string) // connected clients (websocket -> username)
+	userStatus  = make(map[string]string)          // status of each user ("active" or "away")
+	broadcast   = make(chan Message)               // broadcast channel
+	mutex       = sync.Mutex{}                     // mutex for clients map
+	chatLog     = "chat_history.log"               // file to store chat history
+	chatHistory []Message                          // in-memory chat history
 )
 
 // Configure the upgrader
@@ -42,27 +43,29 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
-// Handle WebSocket connections
-func handleConnections(w http.ResponseWriter, r *http.Request) {
-	// Extract username from URL query parameters
+func getUsernameFromRequest(r *http.Request) (string, error) {
 	username := r.URL.Query().Get("username")
-	if username == "" {
-		http.Error(w, "Username is required", http.StatusBadRequest)
-		return
+	if len(username) > 20 {
+		username = username[:20]
 	}
 
-	// Check if username already exists and add a suffix if needed
+	log.Printf("trying to register username: %s", username)
+	if username == "" {
+		return "", fmt.Errorf("failed to extract username")
+	}
+
 	mutex.Lock()
 	baseUsername := username
-	userCount, exists := activeUsers[username]
+	_, exists := userStatus[username]
 
+	log.Printf("%s", userStatus)
 	// If username exists, add a suffix
-	if exists && userCount > 0 {
+	if exists {
 		// Find the next available number
 		suffix := 2
 		for {
-			newUsername := fmt.Sprintf("%s#%d", baseUsername, suffix)
-			if _, taken := activeUsers[newUsername]; !taken {
+			newUsername := fmt.Sprintf("%s%d", baseUsername, suffix)
+			if _, taken := userStatus[newUsername]; !taken {
 				username = newUsername
 				break
 			}
@@ -71,273 +74,179 @@ func handleConnections(w http.ResponseWriter, r *http.Request) {
 	}
 	mutex.Unlock()
 
-	log.Printf("Connection request from user: %s", username)
+	return username, nil
+}
 
-	// Upgrade HTTP connection to WebSocket with modified username in header
+func becomeWebsocket(
+	w http.ResponseWriter, r *http.Request, before func(headers http.Header), after func(ws *websocket.Conn),
+) {
 	headers := http.Header{}
-	// Include the potentially modified username in the response headers
-	headers.Add("X-Assigned-Username", username)
-
+	before(headers)
 	ws, err := upgrader.Upgrade(w, r, headers)
 	if err != nil {
 		log.Printf("Error upgrading to WebSocket: %v", err)
 		return
 	}
 	defer ws.Close()
+	after(ws)
+}
 
-	// Register new client
-	mutex.Lock()
+func registerConnection(username string, ws *websocket.Conn) {
 	clients[ws] = username
-
-	// Increment connection count for this user
-	activeUsers[username]++
-
-	// Check if this is a new user or a reconnection
-	isNewUser := activeUsers[username] == 1
-
-	// Get list of active users
-	activeUsersList := []string{}
-	for user, count := range activeUsers {
-		if count > 0 {
-			activeUsersList = append(activeUsersList, user)
-		}
+	if _, exists := userStatus[username]; !exists {
+		userStatus[username] = "active"
 	}
-	mutex.Unlock()
+	log.Printf("Client connected: %s, total clients: %d, new user: %v", username, len(clients))
+}
 
-	log.Printf("Client connected: %s, total clients: %d, new user: %v", username, len(clients), isNewUser)
-
-	// Send assigned username message directly to this client first
-	assignedUsernameMsg := Message{
-		Username:  "System",
-		Content:   username,            // Send the assigned username as content
-		Type:      "assigned_username", // Special message type
-		Timestamp: time.Now(),
-	}
-
-	// Send the assigned username message directly to this client
-	if err := ws.WriteJSON(assignedUsernameMsg); err != nil {
+func writeToClient(message Message, ws *websocket.Conn) {
+	log.Printf("%s", message)
+	if err := ws.WriteJSON(message); err != nil {
 		log.Printf("Error sending assigned username: %v", err)
 	}
+}
 
-	// Send welcome message if this is a new user
-	if isNewUser {
-		// Get updated list of active users
-		mutex.Lock()
-		updatedUsersList := []string{}
-		for user, count := range activeUsers {
-			if count > 0 {
-				updatedUsersList = append(updatedUsersList, user)
-			}
-		}
-		mutex.Unlock()
+func broadcastWithDebug(message Message) {
+	log.Printf("%s", message)
+	broadcast <- message
+}
 
-		// Create welcome message with updated user list
-		welcomeMsg := Message{
-			Username:  "System",
-			Content:   fmt.Sprintf("%s has joined the chat", username),
-			Type:      "system",
-			Timestamp: time.Now(),
-			Users:     updatedUsersList,
-		}
-		broadcast <- welcomeMsg
+func broadcastNewUser(username string) {
+	broadcastWithDebug(Message{
+		Username:  "System",
+		Content:   fmt.Sprintf("%s has joined the chat", username),
+		Type:      "system",
+		Timestamp: time.Now(),
+		Users:     nil,
+		Status:    userStatus[username],
+	})
+}
 
-		// Also send a separate userlist message to all clients
-		userListMsg := Message{
-			Type:      "userlist",
-			Content:   "Current active users",
-			Timestamp: time.Now(),
-			Users:     updatedUsersList,
-		}
-		broadcast <- userListMsg
-	} else {
-		// Send active users list to the reconnected user
-		userListMsg := Message{
-			Type:      "userlist",
-			Content:   "Current active users",
-			Timestamp: time.Now(),
-			Users:     activeUsersList,
-		}
-
-		// Send directly to this client only
-		ws.WriteJSON(userListMsg)
+func broadcastUserList() {
+	userList := make([]string, 0)
+	for k := range userStatus {
+		userList = append(userList, k)
 	}
 
-	// Listen for messages from this client
-	for {
-		var rawMsg json.RawMessage
-		if err := ws.ReadJSON(&rawMsg); err != nil {
-			log.Printf("Error reading message from %s: %v", username, err)
-			mutex.Lock()
-			delete(clients, ws)
-			activeUsers[username]--
-			// If this was the last connection, mark user as inactive and send leave message
-			if activeUsers[username] <= 0 {
-				hasOtherConnections := false
-				for _, otherUsername := range clients {
-					if otherUsername == username {
-						hasOtherConnections = true
-						break
-					}
-				}
-				if !hasOtherConnections && !pendingLeaves[username] {
-					activeUsers[username] = 0
-					pendingLeaves[username] = true
-					usernameCopy := username
-					go func() {
-						time.Sleep(3 * time.Second)
-						mutex.Lock()
-						if activeUsers[usernameCopy] > 0 {
-							pendingLeaves[usernameCopy] = false
-							mutex.Unlock()
-							log.Printf("User %s reconnected, canceling leave message", usernameCopy)
-							return
-						}
-						pendingLeaves[usernameCopy] = false
-						activeUsersList := []string{}
-						for user, count := range activeUsers {
-							if count > 0 && user != usernameCopy {
-								activeUsersList = append(activeUsersList, user)
-							}
-						}
-						mutex.Unlock()
-						leaveMsg := Message{
-							Type:      "system",
-							Content:   fmt.Sprintf("%s has left the chat", usernameCopy),
-							Timestamp: time.Now(),
-							Users:     activeUsersList,
-						}
-						broadcast <- leaveMsg
-						log.Printf("User %s has left the chat (all connections closed)", usernameCopy)
-					}()
-				}
-			}
-			mutex.Unlock()
-			log.Printf("Client disconnected: %s, total clients: %d", username, len(clients))
-			break
-		}
+	broadcastWithDebug(Message{
+		Type:       "userlist",
+		Content:    "Current active users",
+		Timestamp:  time.Now(),
+		Users:      userList,
+		UserStatus: userStatus,
+	})
+}
 
-		// Unmarshal to check type
-		var typeProbe struct {
-			Type string `json:"type"`
-		}
-		if err := json.Unmarshal(rawMsg, &typeProbe); err == nil && typeProbe.Type == "ping" {
+func removeUser(username string, ws *websocket.Conn) {
+	delete(clients, ws)
+	delete(userStatus, username)
+	broadcastUserList()
+}
+
+func handleSystemRequests(username string, rawMsg json.RawMessage, ws *websocket.Conn) error {
+	var typeProbe struct {
+		Type    string `json:"type"`
+		Content string `json:"content"`
+	}
+
+	if err := json.Unmarshal(rawMsg, &typeProbe); err == nil {
+		if typeProbe.Type == "ping" {
 			pongMsg := Message{
 				Type:      "pong",
 				Username:  "System",
 				Timestamp: time.Now(),
 			}
 			ws.WriteJSON(pongMsg)
-			continue
-		}
-
-		// Fallback: treat as normal message
-		var msg struct {
-			Content string `json:"content"`
-		}
-		if err := json.Unmarshal(rawMsg, &msg); err != nil {
-			log.Printf("Error reading message from %s: %v", username, err)
-			mutex.Lock()
-			delete(clients, ws)
-			mutex.Unlock()
-
-			// Decrement connection count for this user
-			mutex.Lock()
-			activeUsers[username]--
-
-			// If this was the last connection, mark user as inactive and send leave message
-			if activeUsers[username] <= 0 {
-				// Double-check there are no other connections for this user
-				hasOtherConnections := false
-				for _, otherUsername := range clients {
-					if otherUsername == username {
-						hasOtherConnections = true
-						break
-					}
-				}
-
-				if !hasOtherConnections && !pendingLeaves[username] {
-					// Reset counter to ensure it doesn't go negative
-					activeUsers[username] = 0
-
-					// Mark this user as having a pending leave
-					pendingLeaves[username] = true
-
-					// Create a copy of the username for the goroutine
-					usernameCopy := username
-
-					// Wait for a short time before sending leave message
-					go func() {
-						// Wait for 3 seconds to see if user reconnects
-						time.Sleep(3 * time.Second)
-
-						mutex.Lock()
-						// Check if user has reconnected
-						if activeUsers[usernameCopy] > 0 {
-							// User reconnected, cancel leave message
-							pendingLeaves[usernameCopy] = false
-							mutex.Unlock()
-							log.Printf("User %s reconnected, canceling leave message", usernameCopy)
-							return
-						}
-
-						// User did not reconnect, send leave message
-						pendingLeaves[usernameCopy] = false
-						mutex.Unlock()
-
-						// Get updated list of active users
-						mutex.Lock()
-						activeUsersList := []string{}
-						for user, count := range activeUsers {
-							if count > 0 && user != usernameCopy {
-								activeUsersList = append(activeUsersList, user)
-							}
-						}
-						mutex.Unlock()
-
-						leaveMsg := Message{
-							Type:      "system",
-							Content:   fmt.Sprintf("%s has left the chat", usernameCopy),
-							Timestamp: time.Now(),
-							Users:     activeUsersList,
-						}
-						broadcast <- leaveMsg
-						log.Printf("User %s has left the chat (all connections closed)", usernameCopy)
-					}()
-				}
+		} else if typeProbe.Type == "status_update" {
+			newStatus := typeProbe.Content
+			if newStatus != "active" && newStatus != "away" {
+				return fmt.Errorf("invalid status update from %s: %s", username, newStatus)
 			}
-			mutex.Unlock()
 
-			log.Printf("Client disconnected: %s, total clients: %d", username, len(clients))
-			break
+			userStatus[username] = newStatus
+			fmt.Printf(newStatus)
+			broadcastUserList()
 		}
-
-		// Create message
-		newMsg := Message{
-			Type:      "message",
-			Username:  username,
-			Content:   msg.Content,
-			Timestamp: time.Now(),
-		}
-
-		log.Printf("Message from %s: %s", username, msg.Content)
-
-		// Send to broadcast channel
-		broadcast <- newMsg
 	}
+	return nil
+}
+
+func handleChatRequest(username string, rawMsg json.RawMessage, ws *websocket.Conn) error {
+	var msg struct {
+		Type    string `json:"type"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(rawMsg, &msg); err != nil {
+		return fmt.Errorf("error reading message from %s: %v", username, err)
+	}
+	if msg.Type != "message" {
+		return nil
+	}
+
+	newMsg := Message{
+		Type:      "message",
+		Username:  username,
+		Content:   msg.Content,
+		Timestamp: time.Now(),
+		Status:    userStatus[username],
+	}
+	broadcast <- newMsg
+	return nil
+}
+
+func listenForRequests(username string, ws *websocket.Conn) error {
+	for {
+		var rawMsg json.RawMessage
+		if err := ws.ReadJSON(&rawMsg); err != nil {
+			log.Printf("Client disconnected due to read error: %s, total clients: %d", username, len(clients))
+			return fmt.Errorf("error reading request: %s", err)
+		}
+		if err := handleSystemRequests(username, rawMsg, ws); err != nil {
+			log.Printf("error handling system request: %s", err)
+		}
+		if err := handleChatRequest(username, rawMsg, ws); err != nil {
+			log.Printf("error handling system request: %s", err)
+		}
+	}
+}
+
+// Handle WebSocket connections
+func handleConnections(w http.ResponseWriter, r *http.Request) {
+	username, err := getUsernameFromRequest(r)
+	if err != nil {
+		log.Printf("Failed to get username: %s", err)
+	}
+
+	becomeWebsocket(w, r,
+		func(headers http.Header) {
+			headers.Add("X-Assigned-Username", username)
+		},
+		func(ws *websocket.Conn) {
+			registerConnection(username, ws)
+			writeToClient(Message{
+				Username:  "System",
+				Content:   username,            // Send the assigned username as content
+				Type:      "assigned_username", // Special message type
+				Timestamp: time.Now(),
+			}, ws)
+
+			broadcastNewUser(username)
+			broadcastUserList()
+			if err := listenForRequests(username, ws); err != nil {
+				log.Printf("connection broken: %s", err)
+				removeUser(username, ws)
+			}
+		})
 }
 
 // Handle message broadcasting
 func handleMessages() {
 	for {
-		// Get next message from broadcast channel
 		msg := <-broadcast
-
-		// Save message to history (only actual messages, not system messages)
 		if msg.Type == "message" {
 			chatHistory = append(chatHistory, msg)
 		}
 
-		// Save to log file - only save actual messages, not system messages
 		if msg.Type == "message" {
 			msgJSON, err := json.Marshal(msg)
 			if err == nil {
@@ -351,19 +260,9 @@ func handleMessages() {
 			}
 		}
 
-		// Send message to all clients
-		mutex.Lock()
-		for client, username := range clients {
-			err := client.WriteJSON(msg)
-			if err != nil {
-				log.Printf("Error sending message to %s: %v", username, err)
-				client.Close()
-				delete(clients, client)
-			} else {
-				log.Printf("Message sent to %s", username)
-			}
+		for client := range clients {
+			writeToClient(msg, client)
 		}
-		mutex.Unlock()
 	}
 }
 
