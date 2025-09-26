@@ -73,6 +73,8 @@ function App() {
       <footer>
         <p>&copy; {new Date().getFullYear()} Real-time Chat App</p>
       </footer>
+      <!-- 100% privacy-first analytics -->
+      <script async src="https://scripts.simpleanalyticscdn.com/latest.js"></script>
     </div>
   );
 }
